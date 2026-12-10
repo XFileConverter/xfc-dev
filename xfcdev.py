@@ -34,6 +34,7 @@ WORKSPACE = Path(__file__).resolve().parent.parent
 KINDS = ("converter", "format", "entrypoint", "library", "core", "manager")
 REPO_PREFIX = {"entrypoint": "xfc-", "converter": "xfc-conv-", "format": "xfc-format-", "library": "xfc-lib-"}
 NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+PAGES_REPOS = {"xfc-registry", "xfc-docs"}  # published with GitHub Pages (built by Actions)
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(a|b|rc)(0|[1-9]\d*))?$")
 
 # Rulesets applied to every repo. RepositoryRole 5 = admin, OrganizationAdmin 1 = org owners.
@@ -325,8 +326,11 @@ def apply_settings(repo: str) -> None:
             "--description",
             "Request to add or change a registry entry",
         )
+    if repo in PAGES_REPOS:
+        # Pages built by a workflow (build_type=workflow); POST creates, PUT updates an existing site
         if gh_api(f"repos/{full}/pages", "POST", {"build_type": "workflow"}, check=False) is None:
-            gh_api(f"repos/{full}/pages", "PUT", {"build_type": "workflow"}, check=False)
+            if gh_api(f"repos/{full}/pages", "PUT", {"build_type": "workflow"}, check=False) is None:
+                warn(f"{repo}: could not enable GitHub Pages; set Settings → Pages → Source to 'GitHub Actions'")
 
 
 def cmd_apply_settings(args: argparse.Namespace) -> None:
