@@ -13,6 +13,8 @@ side by side. Requires git and gh (logged in); new-module/update-template also n
   ./xfcdev.py release REPO VERSION                bump project.version, commit, tag vVERSION, push
   ./xfcdev.py apply-settings (REPO... | --all)    standard GitHub settings and rulesets
   ./xfcdev.py update-template (REPO... | --all)   copier update module repos to the latest template
+  ./xfcdev.py dev-root [PATH] [--no-sync]          dev install root linking every local module checkout
+  ./xfcdev.py run [-e ENTRY] [--] ARGS...         run an entry point (default entry.cli) from the dev root
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,6 +38,9 @@ KINDS = ("converter", "format", "entrypoint", "library", "core", "manager")
 REPO_PREFIX = {"entrypoint": "xfc-", "converter": "xfc-conv-", "format": "xfc-format-", "library": "xfc-lib-"}
 NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 PAGES_REPOS = {"xfc-registry", "xfc-docs", "xfileconverter.github.io"}  # published with GitHub Pages (built by Actions)
+DEV_ROOT = WORKSPACE / ".xfc-root"
+# Must match xfc_core.boot.SHIM: puts the given core src on sys.path and runs its boot.
+BOOT_SHIM = "import sys;sys.path.insert(0,sys.argv.pop(1));from xfc_core.boot import main;main()"
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(a|b|rc)(0|[1-9]\d*))?$")
 
 # Rulesets applied to every repo. RepositoryRole 5 = admin, OrganizationAdmin 1 = org owners.
@@ -393,6 +399,70 @@ def cmd_update_template(args: argparse.Namespace) -> None:
     print("Review the changes (git diff), then commit them in each repo.")
 
 
+def local_modules() -> list[tuple[Path, dict, dict]]:
+    """(path, [project], [tool.xfc]) of every local checkout that is an XFC module."""
+    found = []
+    for path in local_repos():
+        pyproject = path / "pyproject.toml"
+        if not pyproject.is_file():
+            continue
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            warn(f"{path.name}: invalid pyproject.toml, skipped")
+            continue
+        xfc = data.get("tool", {}).get("xfc")
+        if isinstance(xfc, dict) and "id" in xfc:
+            found.append((path, data.get("project", {}), xfc))
+    return found
+
+
+def cmd_dev_root(args: argparse.Namespace) -> None:
+    root = Path(args.path).resolve() if args.path else DEV_ROOT
+    modules = {}
+    for path, project, xfc in local_modules():
+        rel = Path(os.path.relpath(path, root)).as_posix()
+        modules[xfc["id"]] = {
+            "active": {"version": project["version"], "source": "path", "path": rel},
+            "staged": None,
+        }
+        if not args.no_sync and xfc["kind"] not in ("core", "manager"):
+            require("uv")
+            info(f"uv sync {path.name}")
+            if run("uv", "sync", "--quiet", cwd=path, check=False).returncode != 0:
+                warn(f"uv sync failed in {path.name}; its packages may be missing")
+    if "xfc.core" not in modules:
+        die("xfc-core is not cloned in the workspace (./xfcdev.py clone-all)")
+    state = root / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    installed = {"schema": 1, "root": str(root), "modules": dict(sorted(modules.items()))}
+    (state / "installed.json").write_text(json.dumps(installed, indent=2) + "\n", encoding="utf-8")
+    info(f"dev root {root}: {', '.join(sorted(modules))}")
+    print(f"Run the CLI with: ./xfcdev.py run -- ARGS   (XFC_ROOT={root})")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    require("uv")
+    root = Path(args.root).resolve() if args.root else DEV_ROOT
+    try:
+        installed = json.loads((root / "state" / "installed.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        die(f"no dev root at {root} (create it: ./xfcdev.py dev-root)")
+    modules = installed["modules"]
+    if args.entry not in modules:
+        die(f"{args.entry} is not in the dev root ({', '.join(sorted(modules))})")
+    core = (root / modules["xfc.core"]["active"]["path"]).resolve()
+    entry = (root / modules[args.entry]["active"]["path"]).resolve()
+    # the interpreter uv would use for the entry module (its .python-version), never a venv's
+    python = out("uv", "python", "find", "--system", cwd=entry) or die("no Python found")
+    version = modules[args.entry]["active"]["version"]
+    cmd = [python, "-I", "-c", BOOT_SHIM, str(core / "src"), "entry", f"{args.entry}@{version}"]
+    extra = args.args[1:] if args.args[:1] == ["--"] else args.args
+    env = {**os.environ, "XFC_ROOT": str(root)}
+    env.pop("XFC_SNAPSHOT", None)
+    raise SystemExit(subprocess.run([*cmd, "--", *extra], env=env).returncode)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -429,6 +499,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("repos", nargs="*")
     p.add_argument("--all", action="store_true")
     p.set_defaults(func=cmd_update_template)
+
+    p = sub.add_parser("dev-root", help="dev install root linking every local module checkout")
+    p.add_argument("path", nargs="?", help=f"default: {DEV_ROOT}")
+    p.add_argument("--no-sync", action="store_true", help="don't run uv sync in the module repos")
+    p.set_defaults(func=cmd_dev_root)
+
+    p = sub.add_parser("run", help="run an entry point from the dev root")
+    p.add_argument("-e", "--entry", default="entry.cli", help="entry point module (default: entry.cli)")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the entry point")
+    p.add_argument("--root", help=f"dev root (default: {DEV_ROOT})")
+    p.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)
     args.func(args)
