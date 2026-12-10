@@ -294,14 +294,20 @@ def cmd_release(args: argparse.Namespace) -> None:
     pyproject.write_text(new_text, encoding="utf-8")
     if (path / "uv.lock").exists():
         run("uv", "lock", "-q", cwd=path)
-    validator = WORKSPACE / ".github" / "ci" / "validate_manifest.py"
-    if validator.is_file():
-        run(sys.executable, str(validator), str(path), "--repo", args.repo)
+    core = WORKSPACE / "xfc-core"
+    if (core / "src" / "xfc_core" / "manifest.py").is_file():  # core owns the manifest rules
+        validate = ["python", "-m", "xfc_core.manifest", "validate", str(path), "--repo", args.repo]
+        run("uv", "run", "-q", "--no-project", "--with", str(core), *validate)
+    else:
+        info("xfc-core is not cloned in the workspace: manifest not validated (CI will)")
 
     run("git", "add", "pyproject.toml", *(["uv.lock"] if (path / "uv.lock").exists() else []), cwd=path)
-    run("git", "commit", "-q", "-m", f"Release {tag}", cwd=path)
+    if out("git", "status", "--porcelain", cwd=path):
+        run("git", "commit", "-q", "-m", f"Release {tag}", cwd=path)
+    else:
+        info(f"version is already {args.version}: tagging the current commit")
     run("git", "tag", "-a", tag, "-m", f"Release {tag}", cwd=path)
-    info(f"committed and tagged {tag}")
+    info(f"tagged {tag}")
     if args.no_push:
         print(f"push with: git -C {path} push --atomic origin main {tag}")
         return
