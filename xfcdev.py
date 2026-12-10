@@ -34,7 +34,7 @@ WORKSPACE = Path(__file__).resolve().parent.parent
 KINDS = ("converter", "format", "entrypoint", "library", "core", "manager")
 REPO_PREFIX = {"entrypoint": "xfc-", "converter": "xfc-conv-", "format": "xfc-format-", "library": "xfc-lib-"}
 NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
-PAGES_REPOS = {"xfc-registry", "xfc-docs"}  # published with GitHub Pages (built by Actions)
+PAGES_REPOS = {"xfc-registry", "xfc-docs", "xfileconverter.github.io"}  # published with GitHub Pages (built by Actions)
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(a|b|rc)(0|[1-9]\d*))?$")
 
 # Rulesets applied to every repo. RepositoryRole 5 = admin, OrganizationAdmin 1 = org owners.

@@ -31,7 +31,7 @@ gh repo clone XFileConverter/xfc-dev
 | `status` | Branch, uncommitted changes, ahead/behind and last tag for every repo |
 | `new-module KIND NAME -d "…"` | Renders the module template, `uv lock`, first commit, creates the public GitHub repo, pushes and applies the standard settings |
 | `release REPO VERSION` | Sets `project.version`, re-locks, validates the manifest, commits, tags `vVERSION` and (after asking) pushes; CI publishes the release |
-| `apply-settings REPO… \| --all` | Standard repo settings: no wiki/projects, delete merged branches, topics `xfc-module` + `xfc-<kind>` for modules, rulesets (protect `main`, admin-only `v*` tags), private vulnerability reporting, immutable releases; Pages for xfc-registry and xfc-docs, labels for the registry |
+| `apply-settings REPO… \| --all` | Standard repo settings: no wiki/projects, delete merged branches, topics `xfc-module` + `xfc-<kind>` for modules, rulesets (protect `main`, admin-only `v*` tags), private vulnerability reporting, immutable releases; Pages for xfc-registry, xfc-docs and xfileconverter.github.io, labels for the registry |
 | `update-template REPO… \| --all` | `copier update` in module repos to apply template changes |
 
 Examples:
