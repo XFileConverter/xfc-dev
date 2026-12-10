@@ -61,6 +61,32 @@ RULESETS = [
     },
 ]
 
+# Extra rulesets for specific repos. xfc-bot can write to xfc-registry; requiring pull requests on
+# main means even a leaked bot key can only propose registry changes, never merge them.
+REPO_RULESETS = {
+    "xfc-registry": [
+        {
+            "name": "require-pull-request",
+            "target": "branch",
+            "enforcement": "active",
+            "bypass_actors": _ADMINS,
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "rules": [
+                {
+                    "type": "pull_request",
+                    "parameters": {
+                        "required_approving_review_count": 0,
+                        "dismiss_stale_reviews_on_push": False,
+                        "require_code_owner_review": False,
+                        "require_last_push_approval": False,
+                        "required_review_thread_resolution": False,
+                    },
+                }
+            ],
+        }
+    ],
+}
+
 
 # --------------------------------------------------------------------------- helpers
 
@@ -301,7 +327,7 @@ def apply_settings(repo: str) -> None:
     run(*edit)
 
     existing = {r["name"]: r["id"] for r in gh_api(f"repos/{full}/rulesets") or []}
-    for ruleset in RULESETS:
+    for ruleset in RULESETS + REPO_RULESETS.get(repo, []):
         if ruleset["name"] in existing:
             gh_api(f"repos/{full}/rulesets/{existing[ruleset['name']]}", "PUT", ruleset)
         else:
