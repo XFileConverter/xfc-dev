@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""XFileConverter development workspace tool.
+
+The workspace is the folder containing this repo; every XFileConverter repo is cloned into it
+side by side. Requires git and gh (logged in); new-module/update-template also need copier and uv.
+
+  ./xfcdev.py clone-all [--pull]                  clone every org repo (and fast-forward existing)
+  ./xfcdev.py status                              branch / changes / ahead-behind / last tag per repo
+  ./xfcdev.py new-module KIND NAME -d "..."       scaffold, create the GitHub repo, push, apply settings
+  ./xfcdev.py release REPO VERSION                bump project.version, commit, tag vVERSION, push
+  ./xfcdev.py apply-settings (REPO... | --all)    standard GitHub settings and rulesets
+  ./xfcdev.py update-template (REPO... | --all)   copier update module repos to the latest template
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ORG = "XFileConverter"
+TEMPLATE = f"gh:{ORG}/xfc-module-template"
+WORKSPACE = Path(__file__).resolve().parent.parent
+
+KINDS = ("converter", "format", "entrypoint", "library", "core", "manager")
+REPO_PREFIX = {"entrypoint": "xfc-", "converter": "xfc-conv-", "format": "xfc-format-", "library": "xfc-lib-"}
+NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(a|b|rc)(0|[1-9]\d*))?$")
+
+# Rulesets applied to every repo. RepositoryRole 5 = admin, OrganizationAdmin 1 = org owners.
+_ADMINS = [
+    {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"},
+    {"actor_id": 1, "actor_type": "OrganizationAdmin", "bypass_mode": "always"},
+]
+RULESETS = [
+    {
+        "name": "protect-main",
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
+    },
+    {
+        # A pushed vX.Y.Z tag publishes an update to every user: only admins may create/move/delete them.
+        "name": "protect-release-tags",
+        "target": "tag",
+        "enforcement": "active",
+        "bypass_actors": _ADMINS,
+        "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}],
+    },
+]
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def info(msg: str) -> None:
+    print(f"\033[1m==>\033[0m {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"\033[33mwarning:\033[0m {msg}", file=sys.stderr)
+
+
+def die(msg: str) -> None:
+    print(f"\033[31merror:\033[0m {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def run(
+    *cmd: str, cwd: Path | None = None, check: bool = True, capture: bool = False, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(cmd, cwd=cwd, text=True, input=stdin, capture_output=capture or stdin is not None)
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() if (capture or stdin) else ""
+        die(f"command failed: {' '.join(cmd)}" + (f"\n{detail}" if detail else ""))
+    return result
+
+
+def out(*cmd: str, cwd: Path | None = None) -> str:
+    return run(*cmd, cwd=cwd, capture=True).stdout.strip()
+
+
+def gh_api(path: str, method: str = "GET", body: dict | None = None, check: bool = True):
+    cmd = ["gh", "api", "-X", method, path, "-H", "Accept: application/vnd.github+json"]
+    if body is not None:
+        cmd += ["--input", "-"]
+    result = run(*cmd, check=check, capture=True, stdin=json.dumps(body) if body is not None else None)
+    if result.returncode != 0:
+        return None
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def require(*tools: str) -> None:
+    missing = [t for t in tools if shutil.which(t) is None]
+    if missing:
+        die(f"missing tools: {', '.join(missing)}")
+
+
+def repo_name(kind: str, name: str) -> str:
+    return f"xfc-{kind}" if kind in ("core", "manager") else REPO_PREFIX[kind] + name
+
+
+def local_repos() -> list[Path]:
+    return sorted(p for p in WORKSPACE.iterdir() if (p / ".git").exists())
+
+
+def module_kind(repo: str) -> str | None:
+    """Kind from [tool.xfc] of the local clone, or of the remote default branch; None = not a module."""
+    path = WORKSPACE / repo / "pyproject.toml"
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+    else:
+        data = gh_api(f"repos/{ORG}/{repo}/contents/pyproject.toml", check=False)
+        if not data or "content" not in data:
+            return None
+        text = base64.b64decode(data["content"]).decode()
+    try:
+        return tomllib.loads(text).get("tool", {}).get("xfc", {}).get("kind")
+    except tomllib.TOMLDecodeError:
+        return None
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_clone_all(args: argparse.Namespace) -> None:
+    require("git", "gh")
+    repos = json.loads(out("gh", "repo", "list", ORG, "--limit", "500", "--json", "name,isArchived"))
+    for repo in sorted(r["name"] for r in repos if not r["isArchived"]):
+        dest = WORKSPACE / repo
+        if dest.exists():
+            if args.pull and (dest / ".git").exists():
+                info(f"pull {repo}")
+                run("git", "pull", "--ff-only", cwd=dest, check=False)
+            continue
+        info(f"clone {repo}")
+        run("gh", "repo", "clone", f"{ORG}/{repo}", str(dest))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    require("git")
+    rows = [("repo", "branch", "changes", "ahead/behind", "last tag")]
+    for path in local_repos():
+
+        def git(*a: str, path: Path = path) -> str:
+            return run("git", *a, cwd=path, check=False, capture=True).stdout.strip()
+
+        branch = git("branch", "--show-current") or "(detached)"
+        changes = len([line for line in git("status", "--porcelain").splitlines() if line])
+        counts = git("rev-list", "--left-right", "--count", "@{u}...HEAD").split()
+        ab = f"+{counts[1]}/-{counts[0]}" if len(counts) == 2 else "no upstream"
+        tag = git("describe", "--tags", "--abbrev=0") or "-"
+        rows.append((path.name, branch, str(changes) if changes else "clean", ab, tag))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)))
+
+
+def cmd_new_module(args: argparse.Namespace) -> None:
+    require("git", "gh", "copier", "uv")
+    kind, name = args.kind, args.name
+    if kind in ("core", "manager"):
+        name = kind
+    elif not name or not NAME_RE.match(name):
+        die("NAME must be lowercase letters/digits separated by single dashes, e.g. 'pillow'")
+    repo = repo_name(kind, name)
+    dest = WORKSPACE / repo
+    if dest.exists() and any(p.name != ".git" for p in dest.iterdir()):
+        die(f"{dest} already exists and is not empty")
+
+    source = TEMPLATE
+    if args.local_template:
+        source = str(WORKSPACE / "xfc-module-template")
+        warn("using the local template: `copier update` will later look for it at this path")
+    data = ["--data", f"kind={kind}", "--data", f"description={args.description}", "--data", f"license={args.license}"]
+    if kind not in ("core", "manager"):
+        data += ["--data", f"name={name}"]
+    info(f"render {repo} from {source}")
+    run("copier", "copy", "--defaults", *data, source, str(dest))
+
+    if not (dest / ".git").exists():
+        run("git", "init", "-b", "main", cwd=dest)
+    info("uv lock")
+    if run("uv", "lock", cwd=dest, check=False).returncode != 0:
+        warn("uv lock failed (does xfc-core exist yet?); commit uv.lock later")
+    run("git", "add", "-A", cwd=dest)
+    run("git", "commit", "-q", "-m", "Initial scaffold from xfc-module-template", cwd=dest)
+
+    if args.no_publish:
+        info(f"created {dest} (not published)")
+        return
+    exists = run("gh", "repo", "view", f"{ORG}/{repo}", "--json", "name", check=False, capture=True).returncode == 0
+    if exists:
+        info(f"push to existing {ORG}/{repo}")
+        if run("git", "remote", "get-url", "origin", cwd=dest, check=False, capture=True).returncode != 0:
+            run("git", "remote", "add", "origin", f"https://github.com/{ORG}/{repo}.git", cwd=dest)
+        run("git", "push", "-u", "origin", "main", cwd=dest)
+    else:
+        info(f"create {ORG}/{repo}")
+        run(
+            "gh",
+            "repo",
+            "create",
+            f"{ORG}/{repo}",
+            "--public",
+            "--source",
+            str(dest),
+            "--push",
+            "--description",
+            args.description,
+        )
+    apply_settings(repo)
+    module_id = (
+        f"xfc.{kind}"
+        if kind in ("core", "manager")
+        else {"entrypoint": "entry", "converter": "conv", "format": "fmt", "library": "lib"}[kind] + f".{name}"
+    )
+    print(
+        f"\nDone. To make it installable, register it: add xfc-registry/modules/{module_id}.toml "
+        f"or open https://github.com/{ORG}/xfc-registry/issues/new?template=register-module.yml"
+    )
+
+
+def cmd_release(args: argparse.Namespace) -> None:
+    require("git")
+    path = WORKSPACE / args.repo
+    pyproject = path / "pyproject.toml"
+    if not pyproject.is_file():
+        die(f"{pyproject} not found")
+    if not VERSION_RE.match(args.version):
+        die("VERSION must be MAJOR.MINOR.PATCH, optionally with a1/b1/rc1")
+    tag = f"v{args.version}"
+    if out("git", "status", "--porcelain", cwd=path):
+        die(f"{args.repo} has uncommitted changes")
+    if out("git", "branch", "--show-current", cwd=path) != "main":
+        die(f"{args.repo} is not on main")
+    run("git", "fetch", "-q", "--tags", "origin", cwd=path)
+    if out("git", "rev-list", "--count", "HEAD..@{u}", cwd=path) != "0":
+        die(f"{args.repo} is behind origin/main; pull first")
+    if (
+        run("git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}", cwd=path, check=False, capture=True).returncode
+        == 0
+    ):
+        die(f"tag {tag} already exists")
+
+    text = pyproject.read_text(encoding="utf-8")
+    new_text, n = re.subn(r'(?m)^version = "[^"]*"', f'version = "{args.version}"', text, count=1)
+    if n != 1:
+        die('no `version = "..."` line found in pyproject.toml')
+    pyproject.write_text(new_text, encoding="utf-8")
+    if (path / "uv.lock").exists():
+        run("uv", "lock", "-q", cwd=path)
+    validator = WORKSPACE / ".github" / "ci" / "validate_manifest.py"
+    if validator.is_file():
+        run(sys.executable, str(validator), str(path), "--repo", args.repo)
+
+    run("git", "add", "pyproject.toml", *(["uv.lock"] if (path / "uv.lock").exists() else []), cwd=path)
+    run("git", "commit", "-q", "-m", f"Release {tag}", cwd=path)
+    run("git", "tag", "-a", tag, "-m", f"Release {tag}", cwd=path)
+    info(f"committed and tagged {tag}")
+    if args.no_push:
+        print(f"push with: git -C {path} push --atomic origin main {tag}")
+        return
+    if not args.yes and input(f"Push main and {tag} to origin (publishes the release)? [y/N] ").lower() != "y":
+        print(f"not pushed; push with: git -C {path} push --atomic origin main {tag}")
+        return
+    run("git", "push", "--atomic", "origin", "main", tag, cwd=path)
+    info(f"pushed; follow the release at https://github.com/{ORG}/{args.repo}/actions")
+
+
+def apply_settings(repo: str) -> None:
+    full = f"{ORG}/{repo}"
+    kind = module_kind(repo)
+    info(f"settings for {full}" + (f" (module: {kind})" if kind else ""))
+    edit = [
+        "gh",
+        "repo",
+        "edit",
+        full,
+        "--enable-wiki=false",
+        "--enable-projects=false",
+        "--delete-branch-on-merge",
+        "--allow-update-branch",
+    ]
+    if kind:
+        edit += ["--add-topic", "xfc-module", "--add-topic", f"xfc-{kind}"]
+    if repo == "xfc-module-template":
+        edit += ["--template"]
+    run(*edit)
+
+    existing = {r["name"]: r["id"] for r in gh_api(f"repos/{full}/rulesets") or []}
+    for ruleset in RULESETS:
+        if ruleset["name"] in existing:
+            gh_api(f"repos/{full}/rulesets/{existing[ruleset['name']]}", "PUT", ruleset)
+        else:
+            gh_api(f"repos/{full}/rulesets", "POST", ruleset)
+
+    if gh_api(f"repos/{full}/private-vulnerability-reporting", "PUT", check=False) is None:
+        warn(f"{repo}: could not enable private vulnerability reporting")
+    if gh_api(f"repos/{full}/immutable-releases", "PUT", check=False) is None:
+        warn(f"{repo}: could not enable immutable releases via the API; enable it in Settings → General → Releases")
+
+    if repo == "xfc-registry":
+        run(
+            "gh",
+            "label",
+            "create",
+            "registry-request",
+            "--repo",
+            full,
+            "--force",
+            "--color",
+            "2f6fdb",
+            "--description",
+            "Request to add or change a registry entry",
+        )
+        if gh_api(f"repos/{full}/pages", "POST", {"build_type": "workflow"}, check=False) is None:
+            gh_api(f"repos/{full}/pages", "PUT", {"build_type": "workflow"}, check=False)
+
+
+def cmd_apply_settings(args: argparse.Namespace) -> None:
+    require("gh")
+    if args.all:
+        repos = [
+            r["name"]
+            for r in json.loads(out("gh", "repo", "list", ORG, "--limit", "500", "--json", "name,isArchived"))
+            if not r["isArchived"]
+        ]
+    elif args.repos:
+        repos = args.repos
+    else:
+        die("give repo names or --all")
+    for repo in sorted(repos):
+        apply_settings(repo)
+
+
+def cmd_update_template(args: argparse.Namespace) -> None:
+    require("git", "copier")
+    paths = (
+        [p for p in local_repos() if (p / ".copier-answers.yml").is_file()]
+        if args.all
+        else [WORKSPACE / r for r in args.repos]
+    )
+    if not paths:
+        die("give repo names or --all")
+    for path in paths:
+        if out("git", "status", "--porcelain", cwd=path):
+            warn(f"{path.name}: uncommitted changes, skipped")
+            continue
+        info(f"copier update {path.name}")
+        run("copier", "update", "--defaults", cwd=path, check=False)
+    print("Review the changes (git diff), then commit them in each repo.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("clone-all", help="clone all repos of the org into the workspace")
+    p.add_argument("--pull", action="store_true", help="also fast-forward repos that already exist")
+    p.set_defaults(func=cmd_clone_all)
+
+    p = sub.add_parser("status", help="overview of all local repos")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("new-module", help="scaffold and publish a new module repo")
+    p.add_argument("kind", choices=KINDS)
+    p.add_argument("name", nargs="?", help="short name, e.g. 'pillow' (not needed for core/manager)")
+    p.add_argument("-d", "--description", required=True)
+    p.add_argument("--license", default="MIT")
+    p.add_argument("--local-template", action="store_true", help="use ../xfc-module-template instead of GitHub")
+    p.add_argument("--no-publish", action="store_true", help="only create it locally")
+    p.set_defaults(func=cmd_new_module)
+
+    p = sub.add_parser("release", help="bump version, commit, tag and push")
+    p.add_argument("repo")
+    p.add_argument("version", help="e.g. 1.2.0 or 1.3.0rc1")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask before pushing")
+    p.set_defaults(func=cmd_release)
+
+    p = sub.add_parser("apply-settings", help="apply standard GitHub settings and rulesets")
+    p.add_argument("repos", nargs="*")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=cmd_apply_settings)
+
+    p = sub.add_parser("update-template", help="copier update module repos")
+    p.add_argument("repos", nargs="*")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=cmd_update_template)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
