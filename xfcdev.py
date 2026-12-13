@@ -426,20 +426,34 @@ def cmd_apply_settings(args: argparse.Namespace) -> None:
 
 def cmd_update_template(args: argparse.Namespace) -> None:
     require("git", "copier")
-    paths = (
-        [p for p in local_repos() if (p / ".copier-answers.yml").is_file()]
-        if args.all
-        else [WORKSPACE / r for r in args.repos]
-    )
+    if args.all:
+        paths = [p for p in local_repos() if (p / ".copier-answers.yml").is_file()]
+    else:
+        paths = [WORKSPACE / r for r in args.repos]
+        for path in paths:
+            if not (path / ".git").exists():
+                die(f"{path.name}: no such repo in the workspace ({WORKSPACE})")
+            if not (path / ".copier-answers.yml").is_file():
+                die(f"{path.name}: no .copier-answers.yml (not made from the template)")
     if not paths:
         die("give repo names or --all")
+    updated, failed = [], []
     for path in paths:
         if out("git", "status", "--porcelain", cwd=path):
             warn(f"{path.name}: uncommitted changes, skipped")
             continue
         info(f"copier update {path.name}")
-        run("copier", "update", "--defaults", cwd=path, check=False)
-    print("Review the changes (git diff), then commit them in each repo.")
+        if run("copier", "update", "--defaults", cwd=path, check=False).returncode == 0:
+            updated.append(path.name)
+        else:
+            failed.append(path.name)
+            warn(f"{path.name}: copier update failed (see above); check `git -C {path} status`")
+    if updated:
+        print(
+            f"Updated {', '.join(updated)}. Review the changes (git diff, *.rej files), then commit them in each repo."
+        )
+    if failed:
+        die(f"copier update failed in: {', '.join(failed)}")
 
 
 def local_modules() -> list[tuple[Path, dict, dict]]:
