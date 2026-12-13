@@ -275,8 +275,6 @@ def cmd_release(args: argparse.Namespace) -> None:
     if not VERSION_RE.match(args.version):
         die("VERSION must be MAJOR.MINOR.PATCH, optionally with a1/b1/rc1")
     new = version_key(args.version)
-    if new[0] >= 1 and not args.allow_1_0:
-        die(f"{args.version} is 1.0.0 or later: module versions stay below 1.0.0 (pass --allow-1.0 to override)")
     tag = f"v{args.version}"
     if out("git", "status", "--porcelain", cwd=path):
         die(f"{args.repo} has uncommitted changes")
@@ -295,6 +293,8 @@ def cmd_release(args: argparse.Namespace) -> None:
     current = tomllib.loads(text).get("project", {}).get("version", "")
     if VERSION_RE.match(current) and new < version_key(current):
         die(f"{args.version} is lower than the current version {current}")
+    if VERSION_RE.match(current) and new[0] > version_key(current)[0] and not args.allow_major:
+        die(f"{args.version} is a new major version (current {current}): pass --allow-major to release it")
     tags = [t for t in out("git", "tag", "--list", "v*", cwd=path).split() if VERSION_RE.match(t[1:])]
     latest = max(tags, key=lambda t: version_key(t[1:]), default=None)
     if latest and new <= version_key(latest[1:]):
@@ -544,7 +544,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("repo")
     p.add_argument("version", help="e.g. 0.2.0 or 0.3.0rc1")
     p.add_argument("--no-push", action="store_true")
-    p.add_argument("--allow-1.0", dest="allow_1_0", action="store_true", help="allow versions >= 1.0.0")
+    p.add_argument("--allow-major", action="store_true", help="allow a new major version (e.g. 1.x → 2.0.0)")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask before pushing")
     p.set_defaults(func=cmd_release)
 
