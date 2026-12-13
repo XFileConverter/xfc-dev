@@ -274,6 +274,9 @@ def cmd_release(args: argparse.Namespace) -> None:
         die(f"{pyproject} not found")
     if not VERSION_RE.match(args.version):
         die("VERSION must be MAJOR.MINOR.PATCH, optionally with a1/b1/rc1")
+    new = version_key(args.version)
+    if new[0] >= 1 and not args.allow_1_0:
+        die(f"{args.version} is 1.0.0 or later: module versions stay below 1.0.0 (pass --allow-1.0 to override)")
     tag = f"v{args.version}"
     if out("git", "status", "--porcelain", cwd=path):
         die(f"{args.repo} has uncommitted changes")
@@ -289,20 +292,35 @@ def cmd_release(args: argparse.Namespace) -> None:
         die(f"tag {tag} already exists")
 
     text = pyproject.read_text(encoding="utf-8")
+    current = tomllib.loads(text).get("project", {}).get("version", "")
+    if VERSION_RE.match(current) and new < version_key(current):
+        die(f"{args.version} is lower than the current version {current}")
+    tags = [t for t in out("git", "tag", "--list", "v*", cwd=path).split() if VERSION_RE.match(t[1:])]
+    latest = max(tags, key=lambda t: version_key(t[1:]), default=None)
+    if latest and new <= version_key(latest[1:]):
+        die(f"{args.version} is not higher than the latest release {latest}")
+    validate_manifest(path, args.repo)  # before touching anything
+
     new_text, n = re.subn(r'(?m)^version = "[^"]*"', f'version = "{args.version}"', text, count=1)
     if n != 1:
         die('no `version = "..."` line found in pyproject.toml')
+    lock = path / "uv.lock"
+    lock_before = lock.read_bytes() if lock.is_file() else None
     pyproject.write_text(new_text, encoding="utf-8")
-    if (path / "uv.lock").exists():
-        run("uv", "lock", "-q", cwd=path)
-    core = WORKSPACE / "xfc-core"
-    if (core / "src" / "xfc_core" / "manifest.py").is_file():  # core owns the manifest rules
-        validate = ["python", "-m", "xfc_core.manifest", "validate", str(path), "--repo", args.repo]
-        run("uv", "run", "-q", "--no-project", "--with", str(core), *validate)
-    else:
-        info("xfc-core is not cloned in the workspace: manifest not validated (CI will)")
+    try:
+        if lock_before is not None:
+            run("uv", "lock", "-q", cwd=path)
+        validate_manifest(path, args.repo)
+    except BaseException:  # die() (SystemExit), Ctrl+C…: put the files back as they were
+        pyproject.write_text(text, encoding="utf-8")
+        if lock_before is not None:
+            lock.write_bytes(lock_before)
+        warn(f"{args.repo}: release aborted, version change undone")
+        raise
 
-    run("git", "add", "pyproject.toml", *(["uv.lock"] if (path / "uv.lock").exists() else []), cwd=path)
+    # uv.lock is committed with the version unless the repo ignores it
+    ignored = run("git", "check-ignore", "-q", "uv.lock", cwd=path, check=False).returncode == 0
+    run("git", "add", "pyproject.toml", *(["uv.lock"] if lock_before is not None and not ignored else []), cwd=path)
     if out("git", "status", "--porcelain", cwd=path):
         run("git", "commit", "-q", "-m", f"Release {tag}", cwd=path)
     else:
@@ -317,6 +335,24 @@ def cmd_release(args: argparse.Namespace) -> None:
         return
     run("git", "push", "--atomic", "origin", "main", tag, cwd=path)
     info(f"pushed; follow the release at https://github.com/{ORG}/{args.repo}/actions")
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    """Sort key of a VERSION_RE version: 1.0.0a1 < 1.0.0b1 < 1.0.0rc1 < 1.0.0."""
+    m = VERSION_RE.match(version)
+    if not m:
+        raise ValueError(version)
+    pre = ({"a": 0, "b": 1, "rc": 2}[m.group(4)], int(m.group(5))) if m.group(4) else (3, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), *pre)
+
+
+def validate_manifest(path: Path, repo: str) -> None:
+    core = WORKSPACE / "xfc-core"
+    if (core / "src" / "xfc_core" / "manifest.py").is_file():  # core owns the manifest rules
+        validate = ["python", "-m", "xfc_core.manifest", "validate", str(path), "--repo", repo]
+        run("uv", "run", "-q", "--no-project", "--with", str(core), *validate)
+    else:
+        info("xfc-core is not cloned in the workspace: manifest not validated (CI will)")
 
 
 def apply_settings(repo: str) -> None:
@@ -492,8 +528,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("release", help="bump version, commit, tag and push")
     p.add_argument("repo")
-    p.add_argument("version", help="e.g. 1.2.0 or 1.3.0rc1")
+    p.add_argument("version", help="e.g. 0.2.0 or 0.3.0rc1")
     p.add_argument("--no-push", action="store_true")
+    p.add_argument("--allow-1.0", dest="allow_1_0", action="store_true", help="allow versions >= 1.0.0")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask before pushing")
     p.set_defaults(func=cmd_release)
 
